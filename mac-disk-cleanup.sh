@@ -10,7 +10,7 @@
 #   - 사용자 홈/캐시만 정리한다. 관리자 소유 휴지통 항목에 한해 비대화식 sudo 사용.
 #     시스템 영역(/var/log 등)은 건드리지 않는다. (/var/log는 newsyslog가 자동 회전)
 #   - BSD 유틸 기준: du -sk, stat -f, df -Pk, grep -oE 등 macOS 기본 명령만 사용.
-#   - 데이터 안전: 캐시/로그/임시파일만, 그것도 mtime/atime 경과 기준으로만 삭제.
+#   - 데이터 안전: 캐시/로그/임시파일 위주로 정리하고, 앱 전용 HTTP 캐시는 앱 종료 시 정리.
 #     모델/VM 데이터(.ollama, .minikube, ~/.cache/huggingface, .lmstudio 등)는
 #     재다운로드 비용이 매우 크므로 절대 자동 삭제하지 않고 12단계에서 용량만 안내한다.
 #
@@ -22,6 +22,7 @@
 #
 # crontab 예시:
 #   0 3 * * 0  $HOME/cronjob/mac-disk-cleanup.sh >> $HOME/cronjob/logs/mac-disk-cleanup.log 2>&1
+# 조회 전용: mac-disk-cleanup.sh --audit (홈 전체, 숨김 경로 포함)
 #
 # launchd 예시: ~/Library/LaunchAgents/com.user.disk-cleanup.plist (StartCalendarInterval)
 # ============================================================
@@ -32,7 +33,6 @@ set -euo pipefail
 export PATH="$HOME/bin:$HOME/.local/bin:$HOME/.nvm/versions/node/v24.13.0/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 LOG_DIR="$HOME/cronjob/logs"
-mkdir -p "$LOG_DIR"
 
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S %Z')
 REPORT=""
@@ -147,13 +147,71 @@ prune_old() {
   find "$dir" -xdev -mindepth 1 -type d -empty -mtime +"$days" -delete 2>/dev/null || true
 }
 
-# -delete는 macOS find에서 -depth를 켜므로 -prune과 함께 쓰지 않는다.
-prune_general_cache() {
-  local cache_dir="$1"
-  [[ -d "$cache_dir" ]] || return 0
-  find "$cache_dir" -xdev -type f -atime +30 \
-    ! -path "$cache_dir/huggingface/*" ! -path "$cache_dir/uv/*" -delete 2>/dev/null || true
+audit_home() {
+  local file empty=0 old=0 partial=0
+  df_gb
+  printf '\n\n홈 디렉토리 할당량 상위 25개 (GiB, 하위 항목 중복 포함)\n'
+  if ! du -kx "$HOME" | LC_ALL=C sort -nr | awk -F '\t' '
+    NR <= 25 { size = $1; sub(/^[^\t]*\t/, ""); printf "%8.2f  %s\n", size / 1048576, $0 }
+  '; then
+    printf '일부 디렉토리의 할당량을 확인하지 못했습니다.\n' >&2
+    partial=1
+  fi
+
+  printf '\n수동 검토 후보 (0바이트 또는 접근·수정 모두 90일 초과)\n'
+  if ! find "$HOME" -xdev -type f \( -size 0c -o \( -atime +90 -mtime +90 \) \) -print0 |
+    {
+      while IFS= read -r -d '' file; do
+        [[ -f "$file" && ! -L "$file" ]] || continue
+        if [[ -s "$file" ]]; then
+          printf '장기 미접근·미수정\t%q\n' "${file#"$HOME"/}"
+          (( old += 1 ))
+        else
+          printf '0바이트\t%q\n' "${file#"$HOME"/}"
+          (( empty += 1 ))
+        fi
+      done
+      printf '후보 합계: 0바이트 %d개 · 장기 미접근·미수정 %d개\n' "$empty" "$old"
+    }; then
+    printf '일부 파일을 조사하지 못했습니다.\n' >&2
+    return 1
+  fi
+  return "$partial"
 }
+
+clean_app_caches() {
+  local app="$1" cache dir physical result status
+  # Chromium 캐시는 인덱스와 데이터를 함께 비워야 한다. 서비스 워커와 사용자 데이터는 보존한다.
+  for cache in Cache 'Code Cache' GPUCache; do
+    dir="$HOME/Library/Application Support/$app/$cache"
+    [[ -d "$dir" ]] || continue
+    physical=$(cd -P -- "$dir" && pwd -P) || continue
+    [[ "$physical" == "$dir" ]] || continue
+    status=0
+    result=$(lsof -nP +D "$dir" 2>&1) || status=$?
+    if [[ "$status" != 1 || -n "$result" ]]; then
+      log "$app/$cache 건너뜀 (열린 파일이 있거나 확인 실패)"
+      continue
+    fi
+    status=0
+    result=$(pgrep -if "/${app}\.app/" 2>&1) || status=$?
+    if [[ "$status" != 1 || -n "$result" ]]; then
+      log "$app 캐시 건너뜀 (앱 실행 중 또는 프로세스 확인 실패)"
+      return 0
+    fi
+    if ! find "$dir" -xdev -mindepth 1 -delete; then
+      log "$app/$cache 일부 정리 실패"
+    fi
+  done
+}
+
+case "$#:${1:-}" in
+  1:--audit) audit_home; exit ;;
+  0:) ;;
+  *) printf '사용법: %s [--audit]\n' "$0" >&2; exit 2 ;;
+esac
+
+mkdir -p "$LOG_DIR"
 
 # --- 정리 전 현황 ---
 BEFORE=$(df_gb)
@@ -167,19 +225,12 @@ add_report "📊 **정리 전**: $BEFORE"
 # ~/Library/Caches 아래에 Chrome/Firefox/Safari/각종 앱 캐시가 모두 모여 있다.
 # 실행 중인 앱이 재다운로드할 수 있도록 7일 경과 파일만 삭제(전체 삭제 지양).
 log "[1/12] ~/Library 캐시 정리"
-LIBRARY_TARGETS=(
-  "$HOME/Library/Caches"
-  "$HOME/Library/Saved Application State"
-)
-LIBRARY_BEFORE=$(du_bytes "${LIBRARY_TARGETS[@]}")
+LIBRARY_BEFORE=$(du_bytes "$HOME/Library/Caches")
 if [[ -d "$HOME/Library/Caches" ]]; then
   find "$HOME/Library/Caches" -xdev -type f -mtime +7 -delete 2>/dev/null || true
   find "$HOME/Library/Caches" -xdev -type d -empty -mtime +7 -delete 2>/dev/null || true
 fi
-if [[ -d "$HOME/Library/Saved Application State" ]]; then
-  find "$HOME/Library/Saved Application State" -xdev -type f -mtime +14 -delete 2>/dev/null || true
-fi
-LIBRARY_AFTER=$(du_bytes "${LIBRARY_TARGETS[@]}")
+LIBRARY_AFTER=$(du_bytes "$HOME/Library/Caches")
 FREED_LIBRARY=$((${LIBRARY_BEFORE:-0} - ${LIBRARY_AFTER:-0}))
 [ "$FREED_LIBRARY" -lt 0 ] && FREED_LIBRARY=0
 add_report "1️⃣ ~/Library 캐시: $(gb "$FREED_LIBRARY") 확보"
@@ -369,28 +420,33 @@ FREED_DEV=$((${DEV_BEFORE:-0} - ${DEV_AFTER:-0}))
 add_report "9️⃣ Xcode/개발 캐시: $(gb "$FREED_DEV") 확보"
 
 # -------------------------------------------------------
-# 10. ~/.cache 및 ~/Library/Logs 정리
+# 10. 앱 HTTP/코드 캐시, uv 캐시 및 사용자 로그 정리
 # -------------------------------------------------------
-# ~/.cache 는 atime 30일 경과 파일만 삭제(보수적). 단, huggingface 캐시는 심볼릭
-# 링크 blob 저장소라 개별 파일을 지우면 캐시가 깨지고 재다운로드(수십 GB) 비용이
-# 막대하므로 prune으로 제외하고, 그 안의 로그만 따로 정리한다. uv는 자체 prune 사용.
-log "[10/12] ~/.cache · ~/Library/Logs 정리"
-CACHE_TARGETS=(
-  "$HOME/.cache"
-  "$HOME/Library/Logs"
-)
-CACHE_BEFORE=$(du_bytes "${CACHE_TARGETS[@]}")
-# 모델 저장소와 uv 캐시는 제외한다. uv는 자체 명령으로 정리한다.
-prune_general_cache "$HOME/.cache"
-# HF 캐시 내부의 로그/임시 파일만 안전하게 정리 (blob/snapshot은 보존)
-find "$HOME/.cache/huggingface" -xdev -type f -path '*/logs/*' -mtime +14 -delete 2>/dev/null || true
+log "[10/12] 앱 캐시 · ~/Library/Logs 정리"
+APP_CACHE_TARGETS=()
+for app in Slack discord Claude obsidian; do
+  for cache in Cache 'Code Cache' GPUCache; do
+    APP_CACHE_TARGETS+=("$HOME/Library/Application Support/$app/$cache")
+  done
+done
+APP_CACHE_BEFORE=$(du_bytes "${APP_CACHE_TARGETS[@]}")
+for app in Slack discord Claude obsidian; do
+  clean_app_caches "$app"
+done
+APP_CACHE_AFTER=$(du_bytes "${APP_CACHE_TARGETS[@]}")
+FREED_APP_CACHE=$((APP_CACHE_BEFORE - APP_CACHE_AFTER))
+[ "$FREED_APP_CACHE" -lt 0 ] && FREED_APP_CACHE=0
+add_report "🧹 앱 HTTP·코드·GPU 캐시: $(gb "$FREED_APP_CACHE") 확보"
+
+# ~/.cache에는 모델과 설치된 런타임도 있으므로 uv의 전용 명령만 사용한다.
+CACHE_BEFORE=$(du_bytes "$HOME/Library/Logs")
 # 사용자 앱 로그 / 진단 리포트 (시스템 로그 /var/log 는 newsyslog가 회전)
 find "$HOME/Library/Logs" -xdev -type f -mtime +30 -delete 2>/dev/null || true
 find "$HOME/Library/Logs" -xdev -mindepth 1 -type d -empty -mtime +30 -delete 2>/dev/null || true
-CACHE_AFTER=$(du_bytes "${CACHE_TARGETS[@]}")
+CACHE_AFTER=$(du_bytes "$HOME/Library/Logs")
 FREED_CACHE=$((${CACHE_BEFORE:-0} - ${CACHE_AFTER:-0}))
 [ "$FREED_CACHE" -lt 0 ] && FREED_CACHE=0
-add_report "🔟 ~/.cache·Logs: $(gb "$FREED_CACHE") 확보"
+add_report "🔟 ~/Library/Logs: $(gb "$FREED_CACHE") 확보"
 
 UV_CACHE_DIR="$HOME/.cache/uv"
 UV_BEFORE=$(du_bytes "$UV_CACHE_DIR")
@@ -419,10 +475,6 @@ find "$HOME/.config/VirtualBox" -xdev -maxdepth 1 -type f \( -name '*.log' -o -n
 find "$HOME/.minecraft/logs" -xdev -type f \( -name '*.log' -o -name '*.log.gz' \) -mtime +30 -delete 2>/dev/null || true
 # Terminal 세션 복원 찌꺼기 (macOS 고유, 무한 누적)
 find "$HOME/.bash_sessions" -xdev -type f -mtime +30 -delete 2>/dev/null || true
-# 홈 최상위 편집기 찌꺼기 (30일 경과)
-find "$HOME" -xdev -maxdepth 1 -type f -mtime +30 \
-  \( -name '*~' -o -name '*.tmp' -o -name '*.swp' -o -name '*.swo' -o -name '*.rej' \) \
-  -delete 2>/dev/null || true
 # .DS_Store 정리 (홈 트리, 동일 볼륨 한정).
 # 대용량 모델/VM 디렉토리·VCS·node_modules·Library는 순회에서 prune → 속도/안전 확보.
 find "$HOME" -xdev \
@@ -457,7 +509,9 @@ ADVISORY_DIRS=(
   "$HOME/.minikube"
   "$HOME/.cache/huggingface"
   "$HOME/.lmstudio"
+  "$HOME/.vscode-server"
   "$HOME/Library/Group Containers/HUAQ24HBR6.dev.orbstack"
+  "$HOME/Library/Application Support/Claude/vm_bundles"
   "$HOME/Library/Application Support/MobileSync/Backup"
 )
 ADVISORY=""
